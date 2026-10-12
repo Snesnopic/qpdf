@@ -457,6 +457,9 @@ namespace qpdf::impl
         std::map<QPDFObjGen, int> page_object_to_seq;
         std::map<QPDFObjGen, int> contents_to_page_seq;
         std::map<int, std::vector<QPDFObjGen>> object_stream_to_objects;
+        // Linearization writes each object stream in both passes, normally with the same data, so
+        // the second pass can reuse what the first one compressed: new stream id -> (data, deflated).
+        std::map<int, std::pair<std::string, std::string>> deflated_object_streams;
         Pl_stack pipeline_stack;
         std::string deterministic_id_data;
         bool did_write_setup{false};
@@ -1962,7 +1965,14 @@ impl::Writer::writeObjectStream(QPDFObjectHandle object)
         write(stream_buffer_pass1);
         stream_buffer_pass1.clear();
         stream_buffer_pass1.shrink_to_fit();
-        if (compressed) {
+        if (compressed && cfg.linearize()) {
+            auto& [data, deflated] = deflated_object_streams[new_stream_id];
+            if (deflated.empty() || data != stream_buffer_pass2) {
+                data = stream_buffer_pass2;
+                deflated = pl::pipe<Pl_Flate>(stream_buffer_pass2, Pl_Flate::a_deflate);
+            }
+            stream_buffer_pass2 = deflated;
+        } else if (compressed) {
             stream_buffer_pass2 = pl::pipe<Pl_Flate>(stream_buffer_pass2, Pl_Flate::a_deflate);
         }
     }
