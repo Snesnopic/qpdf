@@ -328,6 +328,10 @@ namespace qpdf
 
         Writer(QPDF& qpdf, Config cfg);
 
+        // Lays out the file cfg describes without writing it, and returns the uncompressed data of
+        // the object streams it would contain, in the order they would be written.
+        static std::vector<std::string> layoutObjectStreams(QPDF& qpdf, Config const& cfg);
+
     }; // class Writer
 } // namespace qpdf
 

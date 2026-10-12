@@ -234,6 +234,15 @@ class QPDFWriter
     QPDF_DLL
     void setNewlineBeforeEndstream(bool);
 
+    // Compress the object streams being written concurrently. run(n, body) must call body(i) once
+    // for every i in [0, n), possibly from several threads at the same time, and return once all
+    // of the calls have returned. Before writing, the writer then lays the file out once without
+    // writing it, to find the data of its object streams, and compresses all of it through run.
+    // The output is the same as without it. Linearized files are written as without it.
+    QPDF_DLL
+    void setObjectStreamRunner(
+        std::function<void(size_t n, std::function<void(size_t)> const& body)> run);
+
     // Set the minimum PDF version.  If the PDF version of the input file (or previously set minimum
     // version) is less than the version passed to this method, the PDF version of the output file
     // will be set to this value.  If the original PDF file's version or previously set minimum

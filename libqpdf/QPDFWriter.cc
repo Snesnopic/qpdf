@@ -4,6 +4,7 @@
 
 #include <qpdf/MD5.hh>
 #include <qpdf/Pl_AES_PDF.hh>
+#include <qpdf/Pl_Discard.hh>
 #include <qpdf/Pl_Flate.hh>
 #include <qpdf/Pl_MD5.hh>
 #include <qpdf/Pl_PNGFilter.hh>
@@ -23,6 +24,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 
 using namespace std::literals;
 using namespace qpdf;
@@ -352,6 +354,7 @@ namespace qpdf::impl
         template <typename... Args>
         Writer& write_no_qdf(Args&&... args);
         void writeObjectStreamOffsets(std::vector<qpdf_offset_t>& offsets, int first_obj);
+        void deflateObjectStreams();
         void writeObjectStream(QPDFObjectHandle object);
         void writeObject(QPDFObjectHandle object, int object_stream_index = -1);
         void writeTrailer(
@@ -457,9 +460,12 @@ namespace qpdf::impl
         std::map<QPDFObjGen, int> page_object_to_seq;
         std::map<QPDFObjGen, int> contents_to_page_seq;
         std::map<int, std::vector<QPDFObjGen>> object_stream_to_objects;
-        // Linearization writes each object stream in both passes, normally with the same data, so
-        // the second pass can reuse what the first one compressed: new stream id -> (data, deflated).
-        std::map<int, std::pair<std::string, std::string>> deflated_object_streams;
+        // Object stream data -> its deflated form, filled ahead of writing by the object stream
+        // runner, or by the first pass when linearizing, which writes each object stream twice.
+        std::unordered_map<std::string, std::string> deflated_object_streams;
+        std::function<void(size_t, std::function<void(size_t)> const&)> object_stream_runner;
+        // Set while laying a file out for layoutObjectStreams: where the object stream data goes.
+        std::vector<std::string>* collected_object_streams{nullptr};
         Pl_stack pipeline_stack;
         std::string deterministic_id_data;
         bool did_write_setup{false};
@@ -1965,15 +1971,22 @@ impl::Writer::writeObjectStream(QPDFObjectHandle object)
         write(stream_buffer_pass1);
         stream_buffer_pass1.clear();
         stream_buffer_pass1.shrink_to_fit();
-        if (compressed && cfg.linearize()) {
-            auto& [data, deflated] = deflated_object_streams[new_stream_id];
-            if (deflated.empty() || data != stream_buffer_pass2) {
-                data = stream_buffer_pass2;
-                deflated = pl::pipe<Pl_Flate>(stream_buffer_pass2, Pl_Flate::a_deflate);
-            }
-            stream_buffer_pass2 = deflated;
+        if (collected_object_streams) {
+            // The file is only being laid out: the data is what matters, not its compression.
+            collected_object_streams->emplace_back(stream_buffer_pass2);
         } else if (compressed) {
-            stream_buffer_pass2 = pl::pipe<Pl_Flate>(stream_buffer_pass2, Pl_Flate::a_deflate);
+            if (auto it = deflated_object_streams.find(stream_buffer_pass2);
+                it != deflated_object_streams.end()) {
+                stream_buffer_pass2 = it->second;
+            } else if (cfg.linearize()) {
+                auto deflated = pl::pipe<Pl_Flate>(stream_buffer_pass2, Pl_Flate::a_deflate);
+                stream_buffer_pass2 =
+                    deflated_object_streams
+                        .try_emplace(std::move(stream_buffer_pass2), std::move(deflated))
+                        .first->second;
+            } else {
+                stream_buffer_pass2 = pl::pipe<Pl_Flate>(stream_buffer_pass2, Pl_Flate::a_deflate);
+            }
         }
     }
 
@@ -2431,6 +2444,45 @@ impl::Writer::doWriteSetup()
 }
 
 void
+QPDFWriter::setObjectStreamRunner(
+    std::function<void(size_t n, std::function<void(size_t)> const& body)> run)
+{
+    m->object_stream_runner = std::move(run);
+}
+
+std::vector<std::string>
+qpdf::Writer::layoutObjectStreams(QPDF& qpdf, Config const& cfg)
+{
+    std::vector<std::string> collected;
+    qpdf::Writer layout(qpdf, cfg);
+    Pl_Discard discard;
+    layout.setOutputPipeline(&discard);
+    layout.m->collected_object_streams = &collected;
+    layout.write();
+    return collected;
+}
+
+void
+impl::Writer::deflateObjectStreams()
+{
+    for (auto& data: qpdf::Writer::layoutObjectStreams(qpdf, cfg)) {
+        deflated_object_streams.try_emplace(std::move(data));
+    }
+    std::vector<std::pair<std::string const*, std::string*>> work;
+    work.reserve(deflated_object_streams.size());
+    for (auto& [data, deflated]: deflated_object_streams) {
+        work.emplace_back(&data, &deflated);
+    }
+    // Biggest first, so that the last ones to finish are short.
+    std::ranges::stable_sort(work, std::ranges::greater{}, [](auto const& item) {
+        return item.first->size();
+    });
+    object_stream_runner(work.size(), [&work](size_t i) {
+        *work[i].second = pl::pipe<Pl_Flate>(*work[i].first, Pl_Flate::a_deflate);
+    });
+}
+
+void
 QPDFWriter::write()
 {
     m->write();
@@ -2439,6 +2491,12 @@ QPDFWriter::write()
 void
 impl::Writer::write()
 {
+    // Linearization data is cached in the QPDF by the first writer to compute it, so a linearized
+    // file can't be laid out by another writer first.
+    if (object_stream_runner && !collected_object_streams && cfg.compress_streams() &&
+        !cfg.qdf() && !cfg.linearize() && cfg.object_streams() != qpdf_o_disable) {
+        deflateObjectStreams();
+    }
     doWriteSetup();
 
     // Set up progress reporting. For linearized files, we write two passes. events_expected is an
