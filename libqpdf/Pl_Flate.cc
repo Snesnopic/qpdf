@@ -23,6 +23,7 @@ namespace
 
 int Pl_Flate::compression_level = Z_DEFAULT_COMPRESSION;
 int Pl_Flate::zopfli_iterations = 15;
+std::function<void(size_t, std::function<void(size_t)> const&)> Pl_Flate::zopfli_runner;
 
 Pl_Flate::Members::Members(size_t out_bufsize, action_e action) :
     out_bufsize(out_bufsize),
@@ -270,6 +271,12 @@ Pl_Flate::setZopfliIterations(int iterations)
 }
 
 void
+Pl_Flate::setZopfliRunner(std::function<void(size_t, std::function<void(size_t)> const&)> run)
+{
+    zopfli_runner = std::move(run);
+}
+
+void
 Pl_Flate::checkError(char const* prefix, int error_code)
 {
     z_stream& zstream = *(static_cast<z_stream*>(m->zdata));
@@ -326,6 +333,15 @@ Pl_Flate::finish_zopfli()
     ZopfliOptions z_opt;
     ZopfliInitOptions(&z_opt);
     z_opt.numiterations = zopfli_iterations;
+# ifdef ZOPFLI_PARALLEL_FOR
+    if (zopfli_runner) {
+        z_opt.parallel_for = [](void* ctx, size_t n, void (*body)(void*, size_t), void* arg) {
+            (*static_cast<decltype(zopfli_runner)*>(ctx))(
+                n, [body, arg](size_t i) { body(arg, i); });
+        };
+        z_opt.parallel_ctx = &zopfli_runner;
+    }
+# endif
     unsigned char* out{nullptr};
     size_t out_size{0};
     ZopfliCompress(

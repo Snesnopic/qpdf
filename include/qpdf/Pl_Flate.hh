@@ -92,6 +92,14 @@ class QPDF_DLL_CLASS Pl_Flate: public Pipeline
     QPDF_DLL
     static void setZopfliIterations(int);
 
+    // Globally set a runner through which zopfli optimizes the blocks of one stream concurrently:
+    // run(n, body) calls body(i) once for every i in [0, n) and returns when all of them are done,
+    // and it must not throw. The compressed data is the same with or without it. Has no effect
+    // without zopfli.
+    QPDF_DLL
+    static void
+    setZopfliRunner(std::function<void(size_t, std::function<void(size_t)> const&)> run);
+
   private:
     QPDF_DLL_PRIVATE
     void handleData(unsigned char const* data, size_t len, int flush);
@@ -106,6 +114,8 @@ class QPDF_DLL_CLASS Pl_Flate: public Pipeline
     static int compression_level;
     QPDF_DLL_PRIVATE
     static int zopfli_iterations;
+    QPDF_DLL_PRIVATE
+    static std::function<void(size_t, std::function<void(size_t)> const&)> zopfli_runner;
 
     class QPDF_DLL_PRIVATE Members
     {
